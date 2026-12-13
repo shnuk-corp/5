@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet,noimageindex,noodp">
+<meta name="googlebot" content="noindex,nofollow,noarchive">
+<meta name="yandex" content="none">
+<meta name="referrer" content="origin">
+<meta name="color-scheme" content="light">
+<title>Shnuk relay</title>
+<style>
+  html,body{margin:0;height:100%;background:transparent;overflow:hidden}
+  body{font-family:"Tektur","Segoe UI",system-ui,sans-serif;color:#000}
+  #solo{display:none;height:100%;align-items:center;justify-content:center;text-align:center;padding:24px;font-size:13px;line-height:1.6;color:rgba(0,0,0,.56)}
+  body.solo #solo{display:flex}
+</style>
+</head>
+<body>
+<div id="solo">Служебный узел Shnuk OS.<br>Откройте основную систему.</div>
+<script>
+(function () {
+  var TOKEN = (location.hash || '').replace(/^#k=/, '');
+  var EP = 'https://text.pollinations.ai/';
+  var BOT = /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|embedly|quora|outbrain|pinterest|vkshare|w3c_validator|curl|wget|python|headless/i;
+  if (BOT.test(navigator.userAgent || '') || navigator.webdriver) { document.body.className = 'solo'; return; }
+  if (window.parent === window) { document.body.className = 'solo'; return; }
+  if (!TOKEN) return;
+  var P = window.parent;
+  function send(m) { try { P.postMessage(Object.assign({ shnuk: 'relay', token: TOKEN }, m), '*'); } catch (e) {} }
+  window.addEventListener('message', function (ev) {
+    var d = ev.data || {};
+    if (d.shnuk !== 'req' || d.token !== TOKEN) return;
+    run(d);
+  });
+  async function run(d) {
+    var body = {
+      messages: d.messages, model: d.model || 'openai',
+      seed: Math.floor(Math.random() * 1e6), private: true,
+      referrer: location.origin, stream: true
+    };
+    if (d.key) body.token = d.key;
+    if (d.max) body.max_tokens = d.max;
+    try {
+      var res = await fetch(EP, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!res.ok) {
+        var t = await res.text().catch(function () { return ''; });
+        send({ type: 'done', req: d.req, ok: false, status: res.status, message: (t || 'HTTP ' + res.status).slice(0, 200) });
+        return;
+      }
+      var ct = res.headers.get('content-type') || '';
+      if (ct.indexOf('text/event-stream') >= 0 && res.body) {
+        var reader = res.body.getReader(), dec = new TextDecoder(), buf = '', full = '';
+        for (;;) {
+          var r = await reader.read();
+          if (r.done) break;
+          buf += dec.decode(r.value, { stream: true });
+          var lines = buf.split('\n');
+          buf = lines.pop();
+          for (var i = 0; i < lines.length; i++) {
+            var ln = lines[i].trim();
+            if (ln.indexOf('data:') !== 0) continue;
+            var pl = ln.slice(5).trim();
+            if (pl === '[DONE]') continue;
+            try {
+              var j = JSON.parse(pl);
+              var ch = j.choices && j.choices[0];
+              var delta = (ch && ((ch.delta && ch.delta.content) || ch.text)) || '';
+              if (delta) { full += delta; send({ type: 'token', req: d.req, text: delta }); }
+            } catch (e) {}
+          }
+        }
+        send({ type: 'done', req: d.req, ok: true, text: full });
+        return;
+      }
+      var text = await res.text(), out = text;
+      if (ct.indexOf('application/json') >= 0) {
+        try {
+          var j2 = JSON.parse(text);
+          out = (j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || j2.response || j2.text || '';
+        } catch (e) {}
+      }
+      send({ type: 'done', req: d.req, ok: true, text: out });
+    } catch (e) {
+      send({ type: 'done', req: d.req, ok: false, message: String((e && e.message) || e) });
+    }
+  }
+  send({ type: 'ready' });
+})();
+</script>
+</body>
+</html>
