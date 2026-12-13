@@ -22,30 +22,48 @@
 (function () {
   var TOKEN = (location.hash || '').replace(/^#k=/, '');
   var EP = 'https://text.pollinations.ai/';
-  var BOT = /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|embedly|quora|outbrain|pinterest|vkshare|w3c_validator|curl|wget|python|headless/i;
+  var BOT = /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|embedly|quora|outbrain|pinterest|vkshare|curl|wget|python|headless/i;
   if (BOT.test(navigator.userAgent || '') || navigator.webdriver) { document.body.className = 'solo'; return; }
   if (window.parent === window) { document.body.className = 'solo'; return; }
   if (!TOKEN) return;
   var P = window.parent;
+  var live = null;
   function send(m) { try { P.postMessage(Object.assign({ shnuk: 'relay', token: TOKEN }, m), '*'); } catch (e) {} }
+  function limitedText(t) { return /RATE_LIMITED|previous request is still running|too many requests|rate.?limit/i.test(String(t || '')); }
+
   window.addEventListener('message', function (ev) {
     var d = ev.data || {};
-    if (d.shnuk !== 'req' || d.token !== TOKEN) return;
+    if (d.token !== TOKEN) return;
+    if (d.shnuk === 'abort') {
+      if (live && live.req === d.req) { try { live.ctrl.abort(); } catch (e) {} }
+      return;
+    }
+    if (d.shnuk !== 'req') return;
+    if (live) { try { live.ctrl.abort(); } catch (e) {} live = null; }
     run(d);
   });
+
   async function run(d) {
+    var ctrl = new AbortController();
+    live = { req: d.req, ctrl: ctrl };
     var body = {
       messages: d.messages, model: d.model || 'openai',
       seed: Math.floor(Math.random() * 1e6), private: true,
       referrer: location.origin, stream: true
     };
-    if (d.key) body.token = d.key;
     if (d.max) body.max_tokens = d.max;
     try {
-      var res = await fetch(EP, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      var res = await fetch(EP, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ctrl.signal
+      });
       if (!res.ok) {
         var t = await res.text().catch(function () { return ''; });
-        send({ type: 'done', req: d.req, ok: false, status: res.status, message: (t || 'HTTP ' + res.status).slice(0, 200) });
+        var st = res.status;
+        if (limitedText(t)) st = 429;
+        send({ type: 'done', req: d.req, ok: false, status: st, message: (t || 'HTTP ' + res.status).slice(0, 400) });
         return;
       }
       var ct = res.headers.get('content-type') || '';
@@ -64,25 +82,41 @@
             if (pl === '[DONE]') continue;
             try {
               var j = JSON.parse(pl);
+              if (j && (j.success === false || j.error)) {
+                var em = (j.error && j.error.message) || j.message || pl;
+                send({ type: 'done', req: d.req, ok: false, status: j.status || (limitedText(em) ? 429 : 500), message: String(em).slice(0, 400) });
+                return;
+              }
               var ch = j.choices && j.choices[0];
               var delta = (ch && ((ch.delta && ch.delta.content) || ch.text)) || '';
               if (delta) { full += delta; send({ type: 'token', req: d.req, text: delta }); }
             } catch (e) {}
           }
         }
+        if (!full.trim()) { send({ type: 'done', req: d.req, ok: false, status: 500, message: 'пустой поток' }); return; }
         send({ type: 'done', req: d.req, ok: true, text: full });
         return;
       }
       var text = await res.text(), out = text;
-      if (ct.indexOf('application/json') >= 0) {
+      if (ct.indexOf('application/json') >= 0 || /^\s*\{/.test(text)) {
         try {
           var j2 = JSON.parse(text);
+          if (j2 && (j2.success === false || j2.error)) {
+            var em2 = (j2.error && j2.error.message) || j2.message || text;
+            send({ type: 'done', req: d.req, ok: false, status: j2.status || (limitedText(em2) ? 429 : 500), message: String(em2).slice(0, 400) });
+            return;
+          }
           out = (j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || j2.response || j2.text || '';
         } catch (e) {}
       }
+      if (!String(out).trim()) { send({ type: 'done', req: d.req, ok: false, status: 500, message: 'пустой ответ' }); return; }
       send({ type: 'done', req: d.req, ok: true, text: out });
     } catch (e) {
-      send({ type: 'done', req: d.req, ok: false, message: String((e && e.message) || e) });
+      var msg = String((e && e.message) || e);
+      if (e && e.name === 'AbortError') { send({ type: 'done', req: d.req, ok: false, stopped: true, message: 'остановлено' }); return; }
+      send({ type: 'done', req: d.req, ok: false, status: 0, message: msg });
+    } finally {
+      if (live && live.req === d.req) live = null;
     }
   }
   send({ type: 'ready' });
