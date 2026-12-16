@@ -22,14 +22,39 @@
 (function () {
   var TOKEN = (location.hash || '').replace(/^#k=/, '');
   var EP = 'https://text.pollinations.ai/';
+  var MAX_DEF = 2048, MAX_CAP = 8192;
+  var FIRST_MS = 45000, IDLE_MS = 25000, TOTAL_MS = 150000;
   var BOT = /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|embedly|quora|outbrain|pinterest|vkshare|curl|wget|python|headless/i;
   if (BOT.test(navigator.userAgent || '') || navigator.webdriver) { document.body.className = 'solo'; return; }
   if (window.parent === window) { document.body.className = 'solo'; return; }
   if (!TOKEN) return;
+
   var P = window.parent;
   var live = null;
+
   function send(m) { try { P.postMessage(Object.assign({ shnuk: 'relay', token: TOKEN }, m), '*'); } catch (e) {} }
-  function limitedText(t) { return /RATE_LIMITED|previous request is still running|too many requests|rate.?limit/i.test(String(t || '')); }
+  function limited(t) { return /RATE_LIMITED|previous request is still running|too many requests|rate.?limit/i.test(String(t || '')); }
+  function jsonOf(t) {
+    var s = String(t || '').trim();
+    if (!s || (s[0] !== '{' && s[0] !== '[')) return null;
+    try { return JSON.parse(s); } catch (e) { return null; }
+  }
+  function errOf(j) {
+    if (!j || typeof j !== 'object') return null;
+    if (j.success === false || j.error) {
+      var e = j.error;
+      var msg = (e && (e.message || e.code)) || j.message || 'служебная ошибка';
+      var st = j.status || (e && e.code === 'RATE_LIMITED' ? 429 : 500);
+      return { status: st, message: String(msg) };
+    }
+    return null;
+  }
+  function textOf(j) {
+    if (!j) return '';
+    if (Array.isArray(j)) return textOf(j[0]);
+    var ch = j.choices && j.choices[0];
+    return String((ch && ((ch.message && ch.message.content) || ch.text)) || j.response || j.text || '');
+  }
 
   window.addEventListener('message', function (ev) {
     var d = ev.data || {};
@@ -45,13 +70,35 @@
 
   async function run(d) {
     var ctrl = new AbortController();
+    var t0 = Date.now(), first = false, beat = Date.now(), done = false;
     live = { req: d.req, ctrl: ctrl };
+
+    var max = parseInt(d.max, 10);
+    if (!max || max < 32) max = MAX_DEF;
+    if (max > MAX_CAP) max = MAX_CAP;
+
+    var wd = setInterval(function () {
+      if (done) return;
+      var now = Date.now();
+      if (!first && now - t0 > FIRST_MS) { try { ctrl.abort(); } catch (e) {} return; }
+      if (first && now - beat > IDLE_MS) { try { ctrl.abort(); } catch (e) {} return; }
+      if (now - t0 > TOTAL_MS) { try { ctrl.abort(); } catch (e) {} }
+    }, 300);
+
     var body = {
-      messages: d.messages, model: d.model || 'openai',
-      seed: Math.floor(Math.random() * 1e6), private: true,
-      referrer: location.origin, stream: true
+      messages: d.messages,
+      model: d.model || 'openai',
+      max_tokens: max,
+      seed: Math.floor(Math.random() * 1e6),
+      private: true,
+      referrer: location.origin,
+      stream: true
     };
-    if (d.max) body.max_tokens = d.max;
+
+    function beatIt(t) { first = true; beat = Date.now(); send({ type: 'token', req: d.req, text: t }); }
+    function fail(status, message) { send({ type: 'done', req: d.req, ok: false, status: status || 0, message: String(message || '').slice(0, 400) }); }
+    function ok(text) { send({ type: 'done', req: d.req, ok: true, text: String(text) }); }
+
     try {
       var res = await fetch(EP, {
         method: 'POST',
@@ -59,66 +106,83 @@
         body: JSON.stringify(body),
         signal: ctrl.signal
       });
+
       if (!res.ok) {
         var t = await res.text().catch(function () { return ''; });
-        var st = res.status;
-        if (limitedText(t)) st = 429;
-        send({ type: 'done', req: d.req, ok: false, status: st, message: (t || 'HTTP ' + res.status).slice(0, 400) });
+        var j = jsonOf(t), e = errOf(j);
+        var st = e ? e.status : res.status;
+        if (limited(t)) st = 429;
+        fail(st, e ? e.message : (t || 'HTTP ' + res.status));
         return;
       }
-      var ct = res.headers.get('content-type') || '';
-      if (ct.indexOf('text/event-stream') >= 0 && res.body) {
-        var reader = res.body.getReader(), dec = new TextDecoder(), buf = '', full = '';
-        for (;;) {
-          var r = await reader.read();
-          if (r.done) break;
-          buf += dec.decode(r.value, { stream: true });
+
+      var ct = (res.headers.get('content-type') || '').toLowerCase();
+      var sse = ct.indexOf('event-stream') >= 0;
+
+      if (!res.body || !res.body.getReader) {
+        var whole = await res.text();
+        var jw = jsonOf(whole), ew = errOf(jw);
+        if (ew) { fail(ew.status, ew.message); return; }
+        var outw = jw ? textOf(jw) : whole;
+        if (!String(outw).trim()) { fail(500, 'пустой ответ'); return; }
+        beatIt(outw); ok(outw);
+        return;
+      }
+
+      var reader = res.body.getReader(), dec = new TextDecoder();
+      var buf = '', full = '', looksJson = null;
+
+      for (;;) {
+        var r = await reader.read();
+        if (r.done) break;
+        var chunk = dec.decode(r.value, { stream: true });
+        if (!chunk) continue;
+        if (sse) {
+          buf += chunk;
           var lines = buf.split('\n');
           buf = lines.pop();
           for (var i = 0; i < lines.length; i++) {
             var ln = lines[i].trim();
             if (ln.indexOf('data:') !== 0) continue;
             var pl = ln.slice(5).trim();
-            if (pl === '[DONE]') continue;
-            try {
-              var j = JSON.parse(pl);
-              if (j && (j.success === false || j.error)) {
-                var em = (j.error && j.error.message) || j.message || pl;
-                send({ type: 'done', req: d.req, ok: false, status: j.status || (limitedText(em) ? 429 : 500), message: String(em).slice(0, 400) });
-                return;
-              }
-              var ch = j.choices && j.choices[0];
-              var delta = (ch && ((ch.delta && ch.delta.content) || ch.text)) || '';
-              if (delta) { full += delta; send({ type: 'token', req: d.req, text: delta }); }
-            } catch (e) {}
+            if (!pl || pl === '[DONE]') continue;
+            var jp = jsonOf(pl), ep = errOf(jp);
+            if (ep) { try { reader.cancel(); } catch (e) {} fail(ep.status, ep.message); return; }
+            var delta = '';
+            if (jp) {
+              var ch = jp.choices && jp.choices[0];
+              delta = (ch && ((ch.delta && ch.delta.content) || ch.text)) || '';
+            }
+            if (delta) { full += delta; beatIt(delta); }
           }
+        } else {
+          if (looksJson === null) looksJson = /^\s*[[{]/.test(chunk);
+          full += chunk;
+          if (!looksJson) beatIt(chunk);
         }
-        if (!full.trim()) { send({ type: 'done', req: d.req, ok: false, status: 500, message: 'пустой поток' }); return; }
-        send({ type: 'done', req: d.req, ok: true, text: full });
+      }
+
+      if (!sse && looksJson) {
+        var jf = jsonOf(full), ef = errOf(jf);
+        if (ef) { fail(ef.status, ef.message); return; }
+        var outf = jf ? textOf(jf) : full;
+        if (!String(outf).trim()) { fail(500, 'пустой ответ'); return; }
+        beatIt(outf); ok(outf);
         return;
       }
-      var text = await res.text(), out = text;
-      if (ct.indexOf('application/json') >= 0 || /^\s*\{/.test(text)) {
-        try {
-          var j2 = JSON.parse(text);
-          if (j2 && (j2.success === false || j2.error)) {
-            var em2 = (j2.error && j2.error.message) || j2.message || text;
-            send({ type: 'done', req: d.req, ok: false, status: j2.status || (limitedText(em2) ? 429 : 500), message: String(em2).slice(0, 400) });
-            return;
-          }
-          out = (j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || j2.response || j2.text || '';
-        } catch (e) {}
-      }
-      if (!String(out).trim()) { send({ type: 'done', req: d.req, ok: false, status: 500, message: 'пустой ответ' }); return; }
-      send({ type: 'done', req: d.req, ok: true, text: out });
+
+      if (!String(full).trim()) { fail(500, 'пустой поток'); return; }
+      ok(full);
     } catch (e) {
-      var msg = String((e && e.message) || e);
       if (e && e.name === 'AbortError') { send({ type: 'done', req: d.req, ok: false, stopped: true, message: 'остановлено' }); return; }
-      send({ type: 'done', req: d.req, ok: false, status: 0, message: msg });
+      fail(0, String((e && e.message) || e));
     } finally {
+      done = true;
+      clearInterval(wd);
       if (live && live.req === d.req) live = null;
     }
   }
+
   send({ type: 'ready' });
 })();
 </script>
