@@ -22,18 +22,17 @@
 (function () {
   var TOKEN = (location.hash || '').replace(/^#k=/, '');
   var EP = 'https://text.pollinations.ai/';
-  var MAX_DEF = 2048, MAX_CAP = 8192;
+  var MAX_DEF = 1024, MAX_CAP = 4096, MAX_CHARS = 15000;
   var FIRST_MS = 45000, IDLE_MS = 25000, TOTAL_MS = 150000;
   var BOT = /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|embedly|quora|outbrain|pinterest|vkshare|curl|wget|python|headless/i;
   if (BOT.test(navigator.userAgent || '') || navigator.webdriver) { document.body.className = 'solo'; return; }
   if (window.parent === window) { document.body.className = 'solo'; return; }
   if (!TOKEN) return;
 
-  var P = window.parent;
-  var live = null;
-
+  var P = window.parent, live = null;
   function send(m) { try { P.postMessage(Object.assign({ shnuk: 'relay', token: TOKEN }, m), '*'); } catch (e) {} }
   function limited(t) { return /RATE_LIMITED|previous request is still running|too many requests|rate.?limit/i.test(String(t || '')); }
+  function tooLong(t) { return /too long|shorten|prompts up to|character limit|context length|maximum context/i.test(String(t || '')); }
   function jsonOf(t) {
     var s = String(t || '').trim();
     if (!s || (s[0] !== '{' && s[0] !== '[')) return null;
@@ -54,6 +53,27 @@
     if (Array.isArray(j)) return textOf(j[0]);
     var ch = j.choices && j.choices[0];
     return String((ch && ((ch.message && ch.message.content) || ch.text)) || j.response || j.text || '');
+  }
+  function sizeOf(ms) { var n = 0; for (var i = 0; i < ms.length; i++) n += String(ms[i].content || '').length + 16; return n; }
+  function fit(list) {
+    var out = list.map(function (m) { return { role: m.role, content: String(m.content || '') }; });
+    if (sizeOf(out) <= MAX_CHARS) return out;
+    var sys = out.length && out[0].role === 'system' ? out.shift() : null;
+    var last = out.length ? out.pop() : null;
+    var budget = MAX_CHARS - (sys ? sys.content.length + 16 : 0) - (last ? last.content.length + 16 : 0);
+    var keep = [];
+    for (var i = out.length - 1; i >= 0; i--) {
+      var s = out[i].content.length + 16;
+      if (s > budget) break;
+      keep.unshift(out[i]); budget -= s;
+    }
+    var res = (sys ? [sys] : []).concat(keep, last ? [last] : []);
+    if (sizeOf(res) <= MAX_CHARS) return res;
+    var sysRoom = Math.min(sys ? sys.content.length : 0, Math.floor(MAX_CHARS * .62));
+    var sysCut = sys ? { role: 'system', content: sys.content.slice(0, sysRoom) } : null;
+    var lastRoom = Math.max(400, MAX_CHARS - (sysCut ? sysCut.content.length + 32 : 0));
+    var lastCut = last ? { role: last.role, content: last.content.slice(0, lastRoom) } : null;
+    return (sysCut ? [sysCut] : []).concat(lastCut ? [lastCut] : []);
   }
 
   window.addEventListener('message', function (ev) {
@@ -76,6 +96,7 @@
     var max = parseInt(d.max, 10);
     if (!max || max < 32) max = MAX_DEF;
     if (max > MAX_CAP) max = MAX_CAP;
+    var messages = fit(d.messages || []);
 
     var wd = setInterval(function () {
       if (done) return;
@@ -86,13 +107,9 @@
     }, 300);
 
     var body = {
-      messages: d.messages,
-      model: d.model || 'openai',
-      max_tokens: max,
-      seed: Math.floor(Math.random() * 1e6),
-      private: true,
-      referrer: location.origin,
-      stream: true
+      messages: messages, model: d.model || 'openai', max_tokens: max,
+      seed: Math.floor(Math.random() * 1e6), private: true,
+      referrer: location.origin, stream: true
     };
 
     function beatIt(t) { first = true; beat = Date.now(); send({ type: 'token', req: d.req, text: t }); }
@@ -112,6 +129,7 @@
         var j = jsonOf(t), e = errOf(j);
         var st = e ? e.status : res.status;
         if (limited(t)) st = 429;
+        if (tooLong(t)) st = 400;
         fail(st, e ? e.message : (t || 'HTTP ' + res.status));
         return;
       }
@@ -123,6 +141,7 @@
         var whole = await res.text();
         var jw = jsonOf(whole), ew = errOf(jw);
         if (ew) { fail(ew.status, ew.message); return; }
+        if (tooLong(whole)) { fail(400, whole.slice(0, 300)); return; }
         var outw = jw ? textOf(jw) : whole;
         if (!String(outw).trim()) { fail(500, 'пустой ответ'); return; }
         beatIt(outw); ok(outw);
@@ -171,6 +190,7 @@
         return;
       }
 
+      if (tooLong(full)) { fail(400, full.slice(0, 300)); return; }
       if (!String(full).trim()) { fail(500, 'пустой поток'); return; }
       ok(full);
     } catch (e) {
