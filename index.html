@@ -3,161 +3,134 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow,noarchive,nosnippet,noimageindex,noodp">
-<meta name="googlebot" content="noindex,nofollow,noarchive">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet,noimageindex,noodp,noydir,none">
+<meta name="googlebot" content="noindex,nofollow,noarchive,nosnippet,noimageindex">
+<meta name="googlebot-news" content="noindex,nofollow">
+<meta name="bingbot" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="slurp" content="noindex,nofollow,noarchive">
 <meta name="yandex" content="none">
+<meta name="duckduckbot" content="noindex,nofollow">
+<meta name="baiduspider" content="noindex,nofollow,noarchive">
+<meta name="sogou" content="noindex,nofollow">
+<meta name="exabot" content="noindex,nofollow">
+<meta name="applebot" content="noindex,nofollow">
+<meta name="applebot-extended" content="noindex,nofollow">
+<meta name="gptbot" content="noindex,nofollow">
+<meta name="ccbot" content="noindex,nofollow">
+<meta name="bytespider" content="noindex,nofollow">
+<meta name="petalbot" content="noindex,nofollow">
+<meta name="amazonbot" content="noindex,nofollow">
+<meta name="facebookexternalhit" content="noindex,nofollow">
+<meta name="twitterbot" content="noindex,nofollow">
+<meta name="google" content="nositelinkssearchbox,notranslate">
 <meta name="referrer" content="origin">
-<meta name="color-scheme" content="light">
-<title>Shnuk relay</title>
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="">
+<title>relay</title>
 <style>
-  html,body{margin:0;height:100%;background:transparent;overflow:hidden}
-  body{font-family:"Tektur","Segoe UI",system-ui,sans-serif;color:#000}
-  #solo{display:none;height:100%;align-items:center;justify-content:center;text-align:center;padding:24px;font-size:13px;line-height:1.6;color:rgba(0,0,0,.56)}
+  *{box-sizing:border-box;margin:0;padding:0;border:0}
+  html,body{height:100%;background:transparent;overflow:hidden}
+  body{font-family:"Tektur","Segoe UI",system-ui,-apple-system,sans-serif;color:#000}
+  #solo{display:none;height:100%;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center;padding:28px;background:#fff}
+  body.solo{background:#fff}
   body.solo #solo{display:flex}
+  .mark{width:56px;height:56px;background:#e10600}
+  .t{font-size:19px;font-weight:700;letter-spacing:-.01em}
+  .s{font-size:13px;line-height:1.65;color:rgba(0,0,0,.56);max-width:340px}
+  .n{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:rgba(0,0,0,.34)}
+  @media (prefers-color-scheme:dark){
+    body.solo{background:#0c0e12;color:#eef2f7}
+    #solo{background:#0c0e12}
+    .s{color:rgba(238,242,247,.62)}
+    .n{color:rgba(238,242,247,.38)}
+  }
 </style>
 </head>
 <body>
-<div id="solo">Служебный узел Shnuk OS.<br>Откройте основную систему.</div>
+<div id="solo">
+  <div class="mark"></div>
+  <div class="t">Служебный узел Shnuk OS</div>
+  <div class="s">Эта страница работает только внутри системы и не предназначена для просмотра отдельно.</div>
+  <div class="n">relay node</div>
+</div>
 <script>
 (function () {
-  var TOKEN = (location.hash || '').replace(/^#k=/, '');
-  var EP = 'https://text.pollinations.ai/';
-  var MAX_DEF = 1024, MAX_CAP = 4096, MAX_CHARS = 15000;
-  var FIRST_MS = 45000, IDLE_MS = 25000, TOTAL_MS = 150000;
-  var BOT = /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|embedly|quora|outbrain|pinterest|vkshare|curl|wget|python|headless/i;
-  if (BOT.test(navigator.userAgent || '') || navigator.webdriver) { document.body.className = 'solo'; return; }
-  if (window.parent === window) { document.body.className = 'solo'; return; }
-  if (!TOKEN) return;
+  'use strict';
 
-  var P = window.parent, live = null;
-  function send(m) { try { P.postMessage(Object.assign({ shnuk: 'relay', token: TOKEN }, m), '*'); } catch (e) {} }
-  function limited(t) { return /RATE_LIMITED|previous request is still running|too many requests|rate.?limit/i.test(String(t || '')); }
-  function tooLong(t) { return /too long|shorten|prompts up to|character limit|context length|maximum context/i.test(String(t || '')); }
-  function jsonOf(t) {
-    var s = String(t || '').trim();
-    if (!s || (s[0] !== '{' && s[0] !== '[')) return null;
-    try { return JSON.parse(s); } catch (e) { return null; }
-  }
-  function errOf(j) {
-    if (!j || typeof j !== 'object') return null;
-    if (j.success === false || j.error) {
-      var e = j.error;
-      var msg = (e && (e.message || e.code)) || j.message || 'служебная ошибка';
-      var st = j.status || (e && e.code === 'RATE_LIMITED' ? 429 : 500);
-      return { status: st, message: String(msg) };
-    }
-    return null;
-  }
-  function textOf(j) {
-    if (!j) return '';
-    if (Array.isArray(j)) return textOf(j[0]);
-    var ch = j.choices && j.choices[0];
-    return String((ch && ((ch.message && ch.message.content) || ch.text)) || j.response || j.text || '');
-  }
-  function sizeOf(ms) { var n = 0; for (var i = 0; i < ms.length; i++) n += String(ms[i].content || '').length + 16; return n; }
-  function fit(list) {
-    var out = list.map(function (m) { return { role: m.role, content: String(m.content || '') }; });
-    if (sizeOf(out) <= MAX_CHARS) return out;
-    var sys = out.length && out[0].role === 'system' ? out.shift() : null;
-    var last = out.length ? out.pop() : null;
-    var budget = MAX_CHARS - (sys ? sys.content.length + 16 : 0) - (last ? last.content.length + 16 : 0);
-    var keep = [];
-    for (var i = out.length - 1; i >= 0; i--) {
-      var s = out[i].content.length + 16;
-      if (s > budget) break;
-      keep.unshift(out[i]); budget -= s;
-    }
-    var res = (sys ? [sys] : []).concat(keep, last ? [last] : []);
-    if (sizeOf(res) <= MAX_CHARS) return res;
-    var sysRoom = Math.min(sys ? sys.content.length : 0, Math.floor(MAX_CHARS * .62));
-    var sysCut = sys ? { role: 'system', content: sys.content.slice(0, sysRoom) } : null;
-    var lastRoom = Math.max(400, MAX_CHARS - (sysCut ? sysCut.content.length + 32 : 0));
-    var lastCut = last ? { role: last.role, content: last.content.slice(0, lastRoom) } : null;
-    return (sysCut ? [sysCut] : []).concat(lastCut ? [lastCut] : []);
+  var EP = 'https://text.pollinations.ai/';
+  var MAX_SERVED = 60;
+  var ABORT_MS = 45000;
+  var BOT = /bot|crawl|spider|slurp|bingpreview|mediapartners|facebookexternalhit|twitterbot|embedly|quora|outbrain|pinterest|vkshare|w3c_validator|curl|wget|python-requests|okhttp|headless|phantom|puppeteer|playwright|selenium|lighthouse|gtmetrix|pingdom|ahrefs|semrush|mj12|dotbot|petalbot|bytespider|gptbot|ccbot|claudebot|amazonbot|applebot|yandex|baiduspider|sogou|exabot|duckduckbot|ia_archiver|archive\.org/i;
+
+  var TOKEN = '';
+  try { TOKEN = decodeURIComponent((location.hash || '').replace(/^#k=/, '')); }
+  catch (e) { TOKEN = (location.hash || '').replace(/^#k=/, ''); }
+
+  function solo() { document.body.className = 'solo'; }
+
+  if (BOT.test(navigator.userAgent || '') || navigator.webdriver) { solo(); return; }
+  if (window.parent === window) { solo(); return; }
+  if (!TOKEN) { solo(); return; }
+
+  var P = window.parent;
+  var busy = false, served = 0;
+
+  function send(m) {
+    try { P.postMessage(Object.assign({ shnuk: 'relay', token: TOKEN }, m), '*'); } catch (e) {}
   }
 
   window.addEventListener('message', function (ev) {
+    if (ev.source !== P) return;
     var d = ev.data || {};
-    if (d.token !== TOKEN) return;
-    if (d.shnuk === 'abort') {
-      if (live && live.req === d.req) { try { live.ctrl.abort(); } catch (e) {} }
-      return;
-    }
-    if (d.shnuk !== 'req') return;
-    if (live) { try { live.ctrl.abort(); } catch (e) {} live = null; }
+    if (d.shnuk !== 'req' || d.token !== TOKEN) return;
+    if (d.req === undefined) return;
     run(d);
   });
 
   async function run(d) {
+    if (busy) { send({ type: 'done', req: d.req, ok: false, message: 'узел занят' }); return; }
+    if (served >= MAX_SERVED) { send({ type: 'done', req: d.req, ok: false, message: 'лимит узла исчерпан' }); return; }
+    busy = true; served++;
+
     var ctrl = new AbortController();
-    var t0 = Date.now(), first = false, beat = Date.now(), done = false;
-    live = { req: d.req, ctrl: ctrl };
-
-    var max = parseInt(d.max, 10);
-    if (!max || max < 32) max = MAX_DEF;
-    if (max > MAX_CAP) max = MAX_CAP;
-    var messages = fit(d.messages || []);
-
-    var wd = setInterval(function () {
-      if (done) return;
-      var now = Date.now();
-      if (!first && now - t0 > FIRST_MS) { try { ctrl.abort(); } catch (e) {} return; }
-      if (first && now - beat > IDLE_MS) { try { ctrl.abort(); } catch (e) {} return; }
-      if (now - t0 > TOTAL_MS) { try { ctrl.abort(); } catch (e) {} }
-    }, 300);
+    var kill = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ABORT_MS);
 
     var body = {
-      messages: messages, model: d.model || 'openai', max_tokens: max,
-      seed: Math.floor(Math.random() * 1e6), private: true,
-      referrer: location.origin, stream: true
+      messages: Array.isArray(d.messages) ? d.messages : [],
+      model: d.model || 'openai',
+      seed: Math.floor(Math.random() * 1e6),
+      private: true,
+      referrer: location.origin,
+      stream: true
     };
-
-    function beatIt(t) { first = true; beat = Date.now(); send({ type: 'token', req: d.req, text: t }); }
-    function fail(status, message) { send({ type: 'done', req: d.req, ok: false, status: status || 0, message: String(message || '').slice(0, 400) }); }
-    function ok(text) { send({ type: 'done', req: d.req, ok: true, text: String(text) }); }
+    if (d.max) body.max_tokens = Math.max(32, Math.min(2048, d.max | 0));
 
     try {
       var res = await fetch(EP, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        referrer: location.origin + '/',
+        cache: 'no-store',
         signal: ctrl.signal
       });
 
       if (!res.ok) {
         var t = await res.text().catch(function () { return ''; });
-        var j = jsonOf(t), e = errOf(j);
-        var st = e ? e.status : res.status;
-        if (limited(t)) st = 429;
-        if (tooLong(t)) st = 400;
-        fail(st, e ? e.message : (t || 'HTTP ' + res.status));
+        send({ type: 'done', req: d.req, ok: false, status: res.status, message: (t || 'HTTP ' + res.status).slice(0, 200) });
         return;
       }
 
       var ct = (res.headers.get('content-type') || '').toLowerCase();
-      var sse = ct.indexOf('event-stream') >= 0;
 
-      if (!res.body || !res.body.getReader) {
-        var whole = await res.text();
-        var jw = jsonOf(whole), ew = errOf(jw);
-        if (ew) { fail(ew.status, ew.message); return; }
-        if (tooLong(whole)) { fail(400, whole.slice(0, 300)); return; }
-        var outw = jw ? textOf(jw) : whole;
-        if (!String(outw).trim()) { fail(500, 'пустой ответ'); return; }
-        beatIt(outw); ok(outw);
-        return;
-      }
-
-      var reader = res.body.getReader(), dec = new TextDecoder();
-      var buf = '', full = '', looksJson = null;
-
-      for (;;) {
-        var r = await reader.read();
-        if (r.done) break;
-        var chunk = dec.decode(r.value, { stream: true });
-        if (!chunk) continue;
-        if (sse) {
-          buf += chunk;
+      if (ct.indexOf('text/event-stream') >= 0 && res.body) {
+        var reader = res.body.getReader();
+        var dec = new TextDecoder();
+        var buf = '', full = '';
+        for (;;) {
+          var r = await reader.read();
+          if (r.done) break;
+          buf += dec.decode(r.value, { stream: true });
           var lines = buf.split('\n');
           buf = lines.pop();
           for (var i = 0; i < lines.length; i++) {
@@ -165,41 +138,35 @@
             if (ln.indexOf('data:') !== 0) continue;
             var pl = ln.slice(5).trim();
             if (!pl || pl === '[DONE]') continue;
-            var jp = jsonOf(pl), ep = errOf(jp);
-            if (ep) { try { reader.cancel(); } catch (e) {} fail(ep.status, ep.message); return; }
-            var delta = '';
-            if (jp) {
-              var ch = jp.choices && jp.choices[0];
-              delta = (ch && ((ch.delta && ch.delta.content) || ch.text)) || '';
-            }
-            if (delta) { full += delta; beatIt(delta); }
+            try {
+              var j = JSON.parse(pl);
+              var ch = j.choices && j.choices[0];
+              var delta = (ch && ((ch.delta && ch.delta.content) || ch.text)) || '';
+              if (delta) { full += delta; send({ type: 'token', req: d.req, text: String(delta) }); }
+            } catch (e) {}
           }
-        } else {
-          if (looksJson === null) looksJson = /^\s*[[{]/.test(chunk);
-          full += chunk;
-          if (!looksJson) beatIt(chunk);
         }
-      }
-
-      if (!sse && looksJson) {
-        var jf = jsonOf(full), ef = errOf(jf);
-        if (ef) { fail(ef.status, ef.message); return; }
-        var outf = jf ? textOf(jf) : full;
-        if (!String(outf).trim()) { fail(500, 'пустой ответ'); return; }
-        beatIt(outf); ok(outf);
+        var okStream = !!full.trim();
+        send({ type: 'done', req: d.req, ok: okStream, text: full, message: okStream ? '' : 'пустой ответ' });
         return;
       }
 
-      if (tooLong(full)) { fail(400, full.slice(0, 300)); return; }
-      if (!String(full).trim()) { fail(500, 'пустой поток'); return; }
-      ok(full);
+      var text = await res.text();
+      var out = text;
+      if (ct.indexOf('application/json') >= 0) {
+        try {
+          var j2 = JSON.parse(text);
+          out = (j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || j2.response || j2.text || '';
+        } catch (e) {}
+      }
+      out = String(out || '').trim();
+      if (out) send({ type: 'token', req: d.req, text: out });
+      send({ type: 'done', req: d.req, ok: !!out, text: out, message: out ? '' : 'пустой ответ' });
     } catch (e) {
-      if (e && e.name === 'AbortError') { send({ type: 'done', req: d.req, ok: false, stopped: true, message: 'остановлено' }); return; }
-      fail(0, String((e && e.message) || e));
+      send({ type: 'done', req: d.req, ok: false, message: String((e && e.message) || e).slice(0, 200) });
     } finally {
-      done = true;
-      clearInterval(wd);
-      if (live && live.req === d.req) live = null;
+      clearTimeout(kill);
+      busy = false;
     }
   }
 
