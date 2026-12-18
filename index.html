@@ -58,8 +58,8 @@
   'use strict';
 
   var EP = 'https://text.pollinations.ai/';
-  var MAX_SERVED = 60;
-  var ABORT_MS = 45000;
+  var MAX_SERVED = 120;
+  var HARD_MS = 40000;
   var BOT = /bot|crawl|spider|slurp|bingpreview|mediapartners|facebookexternalhit|twitterbot|embedly|quora|outbrain|pinterest|vkshare|w3c_validator|curl|wget|python-requests|okhttp|headless|phantom|puppeteer|playwright|selenium|lighthouse|gtmetrix|pingdom|ahrefs|semrush|mj12|dotbot|petalbot|bytespider|gptbot|ccbot|claudebot|amazonbot|applebot|yandex|baiduspider|sogou|exabot|duckduckbot|ia_archiver|archive\.org/i;
 
   var TOKEN = '';
@@ -73,27 +73,58 @@
   if (!TOKEN) { solo(); return; }
 
   var P = window.parent;
-  var busy = false, served = 0;
+  var served = 0;
+  var live = null;
 
   function send(m) {
     try { P.postMessage(Object.assign({ shnuk: 'relay', token: TOKEN }, m), '*'); } catch (e) {}
   }
 
+  function stop(silent) {
+    if (!live) return;
+    var j = live;
+    live = null;
+    clearTimeout(j.kill);
+    try { j.ctrl.abort(); } catch (e) {}
+    if (!silent) send({ type: 'aborted', req: j.req });
+  }
+
   window.addEventListener('message', function (ev) {
     if (ev.source !== P) return;
     var d = ev.data || {};
-    if (d.shnuk !== 'req' || d.token !== TOKEN) return;
-    if (d.req === undefined) return;
-    run(d);
+    if (d.token !== TOKEN) return;
+    if (d.shnuk === 'ctl' && d.type === 'abort') { stop(false); return; }
+    if (d.shnuk !== 'req' || d.req === undefined) return;
+    stop(true);
+    setTimeout(function () { run(d); }, 60);
   });
 
+  function parseErr(text, status) {
+    var raw = String(text || '');
+    var code = '', msg = '';
+    try {
+      var j = JSON.parse(raw);
+      var e = j.error || j;
+      code = String(e.code || j.code || '');
+      msg = String(e.message || j.message || '');
+    } catch (e) {}
+    if (!msg) msg = raw.replace(/\s+/g, ' ').trim();
+    return { code: code, message: (msg || 'HTTP ' + status).slice(0, 220) };
+  }
+
   async function run(d) {
-    if (busy) { send({ type: 'done', req: d.req, ok: false, message: 'узел занят' }); return; }
-    if (served >= MAX_SERVED) { send({ type: 'done', req: d.req, ok: false, message: 'лимит узла исчерпан' }); return; }
-    busy = true; served++;
+    if (served >= MAX_SERVED) { send({ type: 'done', req: d.req, ok: false, code: 'NODE_LIMIT', message: 'лимит узла исчерпан' }); return; }
+    served++;
 
     var ctrl = new AbortController();
-    var kill = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ABORT_MS);
+    var job = { req: d.req, ctrl: ctrl, kill: 0 };
+    live = job;
+    job.kill = setTimeout(function () {
+      if (live !== job) return;
+      live = null;
+      try { ctrl.abort(); } catch (e) {}
+      send({ type: 'done', req: d.req, ok: false, code: 'timeout', message: 'сервис не ответил вовремя' });
+    }, HARD_MS);
 
     var body = {
       messages: Array.isArray(d.messages) ? d.messages : [],
@@ -104,6 +135,14 @@
       stream: true
     };
     if (d.max) body.max_tokens = Math.max(32, Math.min(2048, d.max | 0));
+
+    var mine = function () { return live === job; };
+    var settle = function (m) {
+      if (!mine()) return;
+      live = null;
+      clearTimeout(job.kill);
+      send(m);
+    };
 
     try {
       var res = await fetch(EP, {
@@ -117,7 +156,8 @@
 
       if (!res.ok) {
         var t = await res.text().catch(function () { return ''; });
-        send({ type: 'done', req: d.req, ok: false, status: res.status, message: (t || 'HTTP ' + res.status).slice(0, 200) });
+        var e = parseErr(t, res.status);
+        settle({ type: 'done', req: d.req, ok: false, status: res.status, code: e.code, message: e.message });
         return;
       }
 
@@ -130,6 +170,7 @@
         for (;;) {
           var r = await reader.read();
           if (r.done) break;
+          if (!mine()) { try { reader.cancel(); } catch (e) {} return; }
           buf += dec.decode(r.value, { stream: true });
           var lines = buf.split('\n');
           buf = lines.pop();
@@ -147,7 +188,7 @@
           }
         }
         var okStream = !!full.trim();
-        send({ type: 'done', req: d.req, ok: okStream, text: full, message: okStream ? '' : 'пустой ответ' });
+        settle({ type: 'done', req: d.req, ok: okStream, code: okStream ? '' : 'empty', text: full, message: okStream ? '' : 'пустой ответ' });
         return;
       }
 
@@ -156,17 +197,22 @@
       if (ct.indexOf('application/json') >= 0) {
         try {
           var j2 = JSON.parse(text);
+          if (j2 && j2.success === false) {
+            var e2 = parseErr(text, res.status);
+            settle({ type: 'done', req: d.req, ok: false, status: j2.status || res.status, code: e2.code, message: e2.message });
+            return;
+          }
           out = (j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || j2.response || j2.text || '';
         } catch (e) {}
       }
       out = String(out || '').trim();
       if (out) send({ type: 'token', req: d.req, text: out });
-      send({ type: 'done', req: d.req, ok: !!out, text: out, message: out ? '' : 'пустой ответ' });
+      settle({ type: 'done', req: d.req, ok: !!out, code: out ? '' : 'empty', text: out, message: out ? '' : 'пустой ответ' });
     } catch (e) {
-      send({ type: 'done', req: d.req, ok: false, message: String((e && e.message) || e).slice(0, 200) });
-    } finally {
-      clearTimeout(kill);
-      busy = false;
+      if (!mine()) return;
+      var aborted = ctrl.signal.aborted || /abort/i.test(String((e && e.name) || ''));
+      if (aborted) { settle({ type: 'aborted', req: d.req }); return; }
+      settle({ type: 'done', req: d.req, ok: false, code: 'network', message: String((e && e.message) || e).slice(0, 200) });
     }
   }
 
